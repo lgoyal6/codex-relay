@@ -153,6 +153,11 @@ func (p *Proxy) serveGeneration(w http.ResponseWriter, r *http.Request) {
 	// The poller can be up to its interval out of date, so a workspace can read as healthy
 	// and still refuse. Upstream's answer wins over the stored reading.
 	attempt := 1
+	if !isImage && resp.StatusCode == http.StatusTooManyRequests {
+		// Hold the refusing workspace spent before deciding where to retry, so the retry and
+		// every later turn see the refusal rather than the reading it contradicts.
+		p.opt.Selector.ObserveQuotaRefusal(r.Context(), d.WorkspaceID)
+	}
 	if !isImage && resp.StatusCode == http.StatusTooManyRequests && rawBody != nil && threadID != "" {
 		retryDecision := p.opt.Selector.Decide(r.Context(), policy.Request{
 			Model:            model,
@@ -206,6 +211,9 @@ func (p *Proxy) serveGeneration(w http.ResponseWriter, r *http.Request) {
 		if f, ok := upstream.MaybeStreamError(frame); ok && inStreamClass == "" {
 			inStreamClass = f.Class
 			streamErrMessage = f.Message
+			if f.Class == "quota" {
+				p.opt.Selector.ObserveQuotaRefusal(context.WithoutCancel(r.Context()), id.WorkspaceID)
+			}
 		}
 	}
 

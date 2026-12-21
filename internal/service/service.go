@@ -41,6 +41,10 @@ type Service struct {
 	// rows rather than slowing a stream: history is optional, routing is not.
 	proxyCache proxyCache
 
+	// refusals holds workspaces upstream refused for quota; see ObserveQuotaRefusal.
+	refusalMu sync.Mutex
+	refusals  map[string]quotaRefusal
+
 	audit     chan proxy.Record
 	once      sync.Once
 	closeOnce sync.Once
@@ -551,6 +555,7 @@ func (s *Service) Refresh(ctx context.Context) error {
 		}
 		st.HandoffBelowPercent = st.ActiveProfile.HandoffBelowPercent
 	}
+	s.applyRefusals(st, s.Clock.Now())
 
 	s.Registry.Publish(st)
 	return nil

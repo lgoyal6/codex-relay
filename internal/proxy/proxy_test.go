@@ -31,6 +31,7 @@ type fakeSelector struct {
 	claimErr   error
 	quota      []upstream.Snapshot
 	quotaWS    string
+	refusedWS  []string
 	models     []string
 	modelsWS   string
 	records    []Record
@@ -78,6 +79,11 @@ func (f *fakeSelector) ObserveQuota(_ context.Context, ws string, s []upstream.S
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.quotaWS, f.quota = ws, s
+}
+func (f *fakeSelector) ObserveQuotaRefusal(_ context.Context, ws string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refusedWS = append(f.refusedWS, ws)
 }
 func (f *fakeSelector) ObserveModels(_ context.Context, ws string, slugs []string) {
 	f.mu.Lock()

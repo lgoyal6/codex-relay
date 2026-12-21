@@ -46,6 +46,10 @@ type Selector interface {
 	Authenticate(ctx context.Context, r *http.Request) (keyID string, err error)
 	// ObserveQuota records rate-limit evidence seen on a real response.
 	ObserveQuota(ctx context.Context, workspaceID string, snaps []upstream.Snapshot)
+	// ObserveQuotaRefusal records that upstream refused a turn on a workspace for quota.
+	// A refusal carries no reading, so without this the last reading taken before the
+	// workspace ran dry keeps routing turns to it until the next usage poll.
+	ObserveQuotaRefusal(ctx context.Context, workspaceID string)
 	// ObserveModels records the model catalog one identity reported. An empty list is
 	// treated as "not observed", never as "supports nothing".
 	ObserveModels(ctx context.Context, workspaceID string, slugs []string)
