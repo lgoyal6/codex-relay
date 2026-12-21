@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,13 +17,24 @@ import (
 // The defect this guards: the last reading before a workspace ran dry said 10% left, every
 // turn after it was refused for quota, and refusals carry no reading, so the relay kept
 // sending turns to that workspace until the next poll. A refusal must hand the next turn off,
-// survive a reading that still reports the old figure, and lapse once the window rolls over.
+// survive a poll that still reports the old figure, and lapse once the window rolls over.
 func TestQuotaRefusalHandsOffUntilTheWindowResets(t *testing.T) {
 	now := time.Now().UTC()
 	reset := now.Add(2 * time.Hour).Unix()
 
+	// The usage endpoint lags the refusal: it still reports the same window at 90% used.
+	var polls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		polls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"rate_limit":{"allowed":true,"limit_reached":false,`+
+			`"primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":%d}}}`, reset)
+	}))
+	defer up.Close()
+
 	sec := secrets.NewMemory()
 	svc := connectService(t, sec)
+	svc.UpstreamBase = up.URL
 	ctx := context.Background()
 
 	for _, ref := range []string{"ref-1", "ref-2"} {
@@ -58,15 +72,27 @@ func TestQuotaRefusalHandsOffUntilTheWindowResets(t *testing.T) {
 		t.Fatalf("after a quota refusal the next turn must leave ws1: %+v", d)
 	}
 
-	// A turn on another conversation still reports the old figure for the same window.
-	// The hold must outlive it.
-	lagging := time.Unix(reset, 0).UTC()
-	svc.ObserveQuota(ctx, "ws1", []upstream.Snapshot{{
-		LimitID: "codex",
-		Primary: &upstream.Window{Minutes: 300, UsedPercent: 90, ResetsAt: &lagging},
-	}})
+	// The refusal starts one poll, not one per refused turn.
+	deadline := time.Now().Add(3 * time.Second)
+	for polls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := polls.Load(); got != 1 {
+		t.Fatalf("usage polls after a burst of refusals = %d, want 1", got)
+	}
+
+	// That poll stored the lagging 90%. The hold must outlive it.
+	var stored float64
+	if err := svc.DB.SQL().QueryRowContext(ctx,
+		`SELECT used_percent FROM quota_windows WHERE workspace_id='ws1' AND window_minutes=300`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 90 {
+		t.Fatalf("poll should have stored the lagging reading, got %v", stored)
+	}
 	if d := svc.Decide(ctx, turn); d.WorkspaceID != "ws2" {
-		t.Fatalf("a lagging reading must not send turns back to the refusing workspace: %+v", d)
+		t.Fatalf("a lagging poll must not send turns back to the refusing workspace: %+v", d)
 	}
 
 	// The window rolls over: upstream reports the next 5-hour window. ws1 is usable again.
