@@ -234,6 +234,9 @@ func (p *Proxy) serveWebSocket(w http.ResponseWriter, r *http.Request, route Rou
 			streamErrMsg.CompareAndSwap(nil, &msg)
 			p.opt.Logger.Warn("upstream refused a turn in-stream",
 				"workspace", id.WorkspaceID, "class", f.Class, "status", f.Status)
+			if f.Class == "quota" {
+				p.opt.Selector.ObserveQuotaRefusal(context.WithoutCancel(ctx), id.WorkspaceID)
+			}
 		}
 	}
 

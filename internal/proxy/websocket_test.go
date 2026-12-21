@@ -412,3 +412,77 @@ func TestWebSocketAsksForHTTPWhenTheModelIsNeeded(t *testing.T) {
 		t.Fatalf("expected one needs_model record, got %+v", sel.records)
 	}
 }
+
+// A quota refusal delivered as a frame must reach the selector, because the refusal carries
+// no reading: without it the last reading before the workspace ran dry keeps routing turns
+// back to a workspace that refuses every one of them. Other refusals must not, or a bad
+// request would empty a healthy workspace.
+func TestWebSocketReportsInStreamQuotaRefusal(t *testing.T) {
+	cases := []struct {
+		name, frame string
+		want        []string
+	}{
+		{"quota", `{"type":"error","status":0,"error":{"message":"The usage limit has been reached"}}`, []string{"w"}},
+		{"request", `{"type":"error","status":400,"error":{"message":"invalid request"}}`, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				_ = c.Write(context.Background(), websocket.MessageText, []byte(tc.frame))
+				<-r.Context().Done()
+			}))
+			defer upstreamSrv.Close()
+
+			sel := &fakeSelector{
+				decision: selected("w"),
+				identity: Identity{WorkspaceID: "w", ChatGPTAccountID: "acct", AccessToken: "tok"},
+			}
+			front := httptest.NewServer(New(Options{
+				UpstreamBase: upstreamSrv.URL + "/backend-api",
+				Selector:     sel,
+				Clock:        clock.System(),
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}))
+			defer front.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			wsURL := "ws" + strings.TrimPrefix(front.URL, "http") + "/backend-api/codex/responses"
+			c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{"thread-id": []string{"refusal-thread"}},
+			})
+			if err != nil {
+				t.Fatalf("dial failed: %v", err)
+			}
+			defer c.CloseNow()
+			if _, data, err := c.Read(ctx); err != nil || string(data) != tc.frame {
+				t.Fatalf("the refusal must still reach the client unchanged: %q, %v", data, err)
+			}
+
+			// The observer runs after the forward; wait for it, then for a quiet moment.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				sel.mu.Lock()
+				n := len(sel.refusedWS)
+				sel.mu.Unlock()
+				if n > 0 {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if tc.want == nil {
+				time.Sleep(200 * time.Millisecond)
+			}
+			sel.mu.Lock()
+			defer sel.mu.Unlock()
+			if strings.Join(sel.refusedWS, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("refusals reported = %v, want %v", sel.refusedWS, tc.want)
+			}
+		})
+	}
+}
