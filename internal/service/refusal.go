@@ -20,6 +20,12 @@ const (
 	// refusalHoldFallback is how long a refused workspace is held spent when the window
 	// that refused has no known reset time.
 	refusalHoldFallback = 10 * time.Minute
+	// refusalPollGap bounds how often a burst of refusals re-polls one workspace: a dozen
+	// parallel turns refused in the same second should cost one usage request, not twelve.
+	refusalPollGap = 30 * time.Second
+	// refusalPollTimeout bounds the poll started after a refusal. It runs detached from
+	// the refused turn, which has usually ended by the time the poll answers.
+	refusalPollTimeout = 45 * time.Second
 	// defaultRefusalWindowMinutes is the window held when the workspace has no reading at
 	// all: without some window the evaluator has no evidence and would not hand off.
 	defaultRefusalWindowMinutes = 300
@@ -34,12 +40,15 @@ type quotaRefusal struct {
 	// anchored is true when until is the window's real reset. Only then does a reading of a
 	// later window prove the refusal is over, because the fallback has no reset to compare.
 	anchored bool
+	// polledAt is when a refusal last started a usage poll for this workspace.
+	polledAt time.Time
 }
 
 // ObserveQuotaRefusal records that upstream refused a turn on workspaceID for quota.
 //
 // The workspace is held spent in the routing snapshot until the window that refused resets,
-// so the next turn hands off instead of being sent back to a workspace that is refusing.
+// so the next turn hands off instead of being sent back to a workspace that is refusing,
+// and a usage poll starts at once so the stored figures catch up.
 //
 // The hold is kept in memory and laid over the stored readings, not written into them,
 // because both the poll and later turn headers overwrite stored readings: a lagging upstream
@@ -60,7 +69,12 @@ func (s *Service) ObserveQuotaRefusal(ctx context.Context, workspaceID string) {
 	if s.refusals == nil {
 		s.refusals = map[string]quotaRefusal{}
 	}
-	_, held := s.refusals[workspaceID]
+	prev, held := s.refusals[workspaceID]
+	hold.polledAt = prev.polledAt
+	pollNow := now.Sub(prev.polledAt) >= refusalPollGap
+	if pollNow {
+		hold.polledAt = now
+	}
 	s.refusals[workspaceID] = hold
 	s.refusalMu.Unlock()
 
@@ -70,6 +84,9 @@ func (s *Service) ObserveQuotaRefusal(ctx context.Context, workspaceID string) {
 	}
 	if err := s.Refresh(ctx); err != nil {
 		s.Log.Warn("could not refresh routing snapshot", "error", err)
+	}
+	if pollNow && s.UpstreamBase != "" {
+		go s.pollAfterRefusal(workspaceID)
 	}
 }
 
@@ -92,6 +109,15 @@ func (s *Service) refusedWindow(ctx context.Context, workspaceID string) (int64,
 	}
 	t := time.Unix(resets.Int64, 0).UTC()
 	return minutes, &t, nil
+}
+
+// pollAfterRefusal refreshes one workspace's stored figures right after a refusal.
+func (s *Service) pollAfterRefusal(workspaceID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), refusalPollTimeout)
+	defer cancel()
+	if err := s.pollWorkspaceUsage(ctx, workspaceID); err != nil {
+		s.Log.Warn("usage poll after quota refusal failed", "workspace", workspaceID, "error", err)
+	}
 }
 
 // applyRefusals lays every live hold over a snapshot being built, and drops lapsed ones.
